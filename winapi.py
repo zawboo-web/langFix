@@ -147,13 +147,48 @@ def installed_layouts():
     return [int(h or 0) for h in arr]
 
 
-def switch_lang(lang, hwnd=None):
-    hwnd = hwnd or foreground()
-    for hkl in installed_layouts():
+def focus_window():
+    hwnd = foreground()
+    gti = GUITHREADINFO(cbSize=ctypes.sizeof(GUITHREADINFO))
+    if user32.GetGUIThreadInfo(window_thread(hwnd), ctypes.byref(gti)) and gti.hwndFocus:
+        return gti.hwndFocus
+    return hwnd
+
+
+def switch_lang(lang, hwnd=None, verify=True):
+    """สลับภาษาคีย์บอร์ดของหน้าต่างที่ใช้อยู่ แล้วตรวจว่าสลับจริง
+    ถ้าไม่สำเร็จ (บางแอป เช่น เบราว์เซอร์/แอป UWP) และมีแค่ 2 ภาษา -> กด Win+Space ให้"""
+    import time
+    fg = hwnd or foreground()
+    layouts = installed_layouts()
+    target = None
+    for hkl in layouts:
         lid = hkl & 0xFFFF
         if (lang == "th" and lid == LANG_TH) or (lang == "en" and lid & 0x3FF == 0x09):
-            user32.PostMessageW(hwnd, WM_INPUTLANGCHANGEREQUEST, 0, hkl)
+            target = hkl
+            break
+    if target is None:
+        return False
+    for h in {fg, focus_window()}:
+        user32.PostMessageW(h, WM_INPUTLANGCHANGEREQUEST, 0, target)
+    if not verify:
+        return True
+    import threading
+    threading.Thread(target=_verify_switch, args=(fg, lang, len(layouts)), daemon=True).start()
+    return True
+
+
+def _verify_switch(fg, lang, n_layouts):
+    import time
+    for _ in range(6):
+        time.sleep(0.05)
+        if current_lang(fg) == lang:
             return True
+    if n_layouts == 2 and foreground() == fg:
+        send([_key(vk=0x5B), _key(vk=0x20), _key(vk=0x20, flags=KEYEVENTF_KEYUP),
+              _key(vk=0x5B, flags=KEYEVENTF_KEYUP)])
+        time.sleep(0.1)
+        return current_lang(fg) == lang
     return False
 
 

@@ -115,6 +115,11 @@ class Lexicon:
         self.th_maxlen = min(25, max(len(w) for w in self.th))
         self.user_en = set()
         self.user_th = set()
+        self.en_prefix = set()
+        for w, z in self.en.items():
+            if z >= 2.5:
+                for i in range(1, len(w) + 1):
+                    self.en_prefix.add(w[:i])
 
     def add_user_words(self, words):
         for w in words:
@@ -264,12 +269,20 @@ def th_score(lex, text):
     cov, nw, words = th_segment(lex, t)
     if cov < 0.999 or not words:
         return False, 0.0
-    logs = [math.log10(1 + lex.th.get(w, 0)) for w in words]
-    conf = min(logs) - 0.35 * (len(words) - 1)
-    if len(words) == 1 and len(t) >= 4:
-        conf = max(conf, 2.5)          # คำยาวที่อยู่ในพจนานุกรม แม้ไม่ค่อยเจอในคลังคำ
-    if any(w in lex.user_th for w in words):
-        conf = max(conf, 3.0)
+    eff = []
+    weak = 0
+    for w in words:
+        v = math.log10(1 + lex.th.get(w, 0))
+        if len(w) >= 4 or w in lex.user_th:
+            v = max(v, 2.5)   # คำยาว/คำประสมในพจนานุกรม แม้ไม่ค่อยเจอในคลังคำ
+        eff.append(v)
+        if v < (3.5 if len(w) <= 2 else 3.0):
+            weak += 1
+    if len(words) == 1:
+        conf = eff[0]
+    else:
+        # ประโยคยาวที่ไม่เว้นวรรค (แบบไทย) ไม่ถูกลงโทษตามจำนวนคำ แต่ลงโทษชิ้นที่ดูแปลก
+        conf = sum(eff) / len(eff) - 0.8 * weak
     return True, conf
 
 
@@ -320,6 +333,18 @@ def key_edits(keys, max_cands=4000):
 EDIT_PENALTY = {"shift": 0.3, "swap": 1.0, "near": 1.3, "extra": 1.2, "missing": 1.5}
 
 
+def _th_strong(lex, txt):
+    """คำที่เดาให้: เป็นคำเดียวที่ใช้บ่อย หรือทุกชิ้นใช้บ่อยมาก"""
+    import math
+    _, _, words = th_segment(lex, txt.strip())
+    if not words:
+        return False
+    logs = [math.log10(1 + lex.th.get(w, 0)) for w in words]
+    if len(words) == 1:
+        return logs[0] >= 2.8 or len(words[0]) >= 4
+    return min(logs) >= 3.5
+
+
 def best_correction(lex, keys, lang, min_len=3):
     if len(keys) < min_len:
         return None
@@ -333,7 +358,8 @@ def best_correction(lex, keys, lang, min_len=3):
         if lang == "th" and not th_orthography_ok(txt.strip()):
             continue
         ok, sc = score(lex, txt, lang)
-        if ok and target_ok(txt, lang, sc - EDIT_PENALTY[kind] * 0.5):
+        # การเดาคำต้องมั่นใจกว่าปกติ
+        if ok and target_ok(txt, lang, sc - EDIT_PENALTY[kind] * 0.5) and (lang == "en" or _th_strong(lex, txt)):
             adj = sc - EDIT_PENALTY[kind]
             if best is None or adj > best[0]:
                 best = (adj, txt, cand, kind)
@@ -370,6 +396,29 @@ class Analyzer:
         self.enable_correction = s.get("autocorrect_incomplete_words", True)
         self.ignore = set(w.lower() for w in s.get("never_convert", []))
         self.history = []  # ภาษาของคำก่อนหน้า (บริบท)
+
+    def early_check(self, keys, capslock=False):
+        """ตรวจระหว่างพิมพ์ (ยังไม่เว้นวรรค) เฉพาะ อังกฤษ->ไทย
+        เพราะคนไทยพิมพ์ทั้งประโยคติดกัน รอเว้นวรรคแล้วจะพังทั้งประโยค
+        คืนข้อความไทยถ้ามั่นใจมาก ไม่งั้น None"""
+        if len(keys) < 4:
+            return None
+        en = render(keys, "en", capslock)
+        low = en.lower()
+        if low in self.ignore or re.search(r"(://|@|\\|www\.|_|=|\d{3})", en):
+            return None
+        letters = re.sub(r"[^a-z]", "", low)
+        if letters == low and low in self.lex.en_prefix:
+            return None  # ยังอาจเป็นคำอังกฤษที่พิมพ์ไม่จบ
+        if re.fullmatch(r"[a-z]+", low) and low in self.lex.en_prefix:
+            return None
+        th = render(keys, "th", capslock)
+        if th in self.ignore or len(th) < 3:
+            return None
+        ok, conf = th_score(self.lex, th)
+        if ok and conf >= 3.0:
+            return th
+        return None
 
     def note_lang(self, lang):
         self.history.append(lang)

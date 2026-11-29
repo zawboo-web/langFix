@@ -30,6 +30,7 @@ DEFAULTS = {
     "hotkey_toggle": ["ctrl+alt+p"],
     "switch_layout_after_convert": True,
     "autocorrect_incomplete_words": True,
+    "detect_while_typing": True,
     "auto_on_enter": True,
     "min_word_length_auto": 3,
     "min_word_length_suggest": 2,
@@ -92,6 +93,12 @@ class Engine:
         self.last = None         # คำที่เพิ่งพิมพ์จบ (ก่อนเว้นวรรค)
         self.last_action = None  # การแปลงล่าสุด (ไว้ย้อนกลับ)
         self.pending = None      # คำแนะนำที่ยังไม่ได้ยืนยัน
+        self.force_lang = None   # บังคับภาษาชั่วคราวหลังแปลง (ระหว่างรอ Windows สลับภาษา)
+        self.force_until = 0
+
+    def force(self, lang, seconds=1.5):
+        self.force_lang = lang
+        self.force_until = time.time() + seconds
 
     def _clear_followups(self):
         self.last = None
@@ -179,6 +186,20 @@ class Engine:
                 self.buf = []
                 self._clear_followups()
                 return False
+            # หลังเพิ่งแปลง ภาษาของ Windows อาจยังสลับไม่ทัน -> พิมพ์ตัวอักษรภาษาใหม่ให้เองชั่วคราว
+            if self.force_lang and lang != self.force_lang:
+                if time.time() < self.force_until:
+                    if self.buf_lang != self.force_lang:
+                        self.buf = []
+                    self._clear_followups()
+                    self.buf.append((key, shift))
+                    self.buf_lang = self.force_lang
+                    ch = core.render([(key, shift)], self.force_lang, w.capslock_on())
+                    self.app.work(("type", ch), frozenset())
+                    return True
+                self.force_lang = None
+            elif self.force_lang and lang == self.force_lang:
+                self.force_lang = None
             if self.buf and lang != self.buf_lang:
                 self.buf = []
             self._clear_followups()
@@ -186,6 +207,23 @@ class Engine:
             self.buf_lang = lang
             if len(self.buf) > 40:
                 self.buf = []
+                return False
+            # ตรวจระหว่างพิมพ์ (อังกฤษ -> ไทย) ไม่ต้องรอเว้นวรรค
+            if s["mode"] == "auto" and lang == "en" and s.get("detect_while_typing", True):
+                th = self.app.analyzer.early_check(self.buf, w.capslock_on())
+                if th:
+                    prev = core.render(self.buf[:-1], "en", w.capslock_on())
+                    self.app.work(("replace", len(self.buf) - 1, th, "th",
+                                   core.Decision(core.Decision.AUTO, prev + core.render(self.buf[-1:], "en"),
+                                                 th, "th", reason="while typing")),
+                                  frozenset(self.held))
+                    self.buf_lang = "th"
+                    self.last_action = {"orig": prev + core.render(self.buf[-1:], "en"), "new": th,
+                                        "orig_lang": "en", "new_lang": "th",
+                                        "typed": prev + core.render(self.buf[-1:], "en"), "auto": True}
+                    self.force("th")
+                    self.stats["auto"] += 1
+                    return True
             return False
 
         # 5) ปุ่มอื่น (ลูกศร, Delete, Tab, Home ...) -> ตำแหน่งเคอร์เซอร์อาจเปลี่ยน
@@ -207,6 +245,7 @@ class Engine:
                                 "typed": d.typed, "auto": True}
             self.app.work(("replace", n, d.target + bchar, d.target_lang, d), frozenset(self.held))
             self.app.analyzer.note_lang(d.target_lang)
+            self.force(d.target_lang)
             self.stats["auto"] += 1
             return True
         # แนะนำ
@@ -290,6 +329,9 @@ class App:
                 self.ui("done", d.typed, d.target, d.corrected)
             if s["log_history"]:
                 log(f"AUTO  {d.typed!r} -> {d.target!r}  ({d.reason})")
+            return
+        if isinstance(job, tuple) and job[0] == "type":
+            w.send(w.ev_text(job[1]))
             return
         if job == "toggle":
             s["enabled"] = not s["enabled"]
