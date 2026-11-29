@@ -354,7 +354,8 @@ class App:
                 e.stats["manual"] += 1
                 log(f"MANUAL {old!r} -> {new!r}")
                 return
-            self.ui("info", "ไม่มีคำให้แปลง — ลองเลือกข้อความแล้วกด Shift+Pause")
+            # ไม่มีคำในหน่วยความจำ (เช่น คลิกเมาส์/เลือกข้อความไปแล้ว) -> แปลงข้อความที่เลือกแทน
+            self.ui("convert_selection", held)
 
     # --- main thread: UI ---
     def convert_selection(self, held):
@@ -378,7 +379,7 @@ class App:
                 root.after(40, lambda: step2(tries + 1))
                 return
             if txt == marker or not txt:
-                self.show("ไม่พบข้อความที่เลือก", None, 1.8)
+                self.show("ไม่มีคำให้แปลง", "พิมพ์คำ หรือเลือกข้อความก่อนแล้วกดอีกครั้ง", 2.2)
                 restore()
                 return
             new, src, dst = core.convert_text(txt)
