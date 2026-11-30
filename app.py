@@ -7,6 +7,7 @@ import ctypes
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -31,6 +32,11 @@ DEFAULTS = {
     "switch_layout_after_convert": True,
     "autocorrect_incomplete_words": True,
     "detect_while_typing": True,
+    "fix_capslock": True,              # แก้คำที่พิมพ์ตอน Caps Lock ค้าง แล้วปิด Caps Lock ให้
+    "warn_capslock_on": True,          # แสดงป๊อปอัปเมื่อ Caps Lock ถูกเปิด
+    "capslock_streak_warning": 2,      # พิมพ์ตัวใหญ่ทั้งคำติดกันกี่คำ ถึงจะถามว่าลืมปิด Caps Lock (0 = ปิด)
+    "disable_capslock_key": False,     # True = ปุ่ม Caps Lock ใช้ไม่ได้ ต้องกด Shift+Caps Lock
+    "thai_capslock_acts_as_shift": True,
     "auto_on_enter": True,
     "min_word_length_auto": 3,
     "min_word_length_suggest": 2,
@@ -83,6 +89,10 @@ class Engine:
         self.app = app
         self.lock = threading.RLock()
         self.held = set()        # VK ของ modifier ที่กดค้าง
+        self.caps = w.capslock_on()
+        self.caps_down = False
+        self.last_event = time.time()
+        self.caps_streak = 0
         self.reset_all()
         self.stats = {"auto": 0, "manual": 0, "undo": 0}
 
@@ -125,6 +135,12 @@ class Engine:
     def on_key(self, vk, down, injected, extra):
         if injected:
             return False
+        now = time.time()
+        if now - self.last_event > 1.5:       # ว่างนาน -> อ่านสถานะ Caps Lock จาก Windows ใหม่
+            self.caps = w.capslock_on()
+        self.last_event = now
+        if vk == w.VK_CAPITAL:
+            return self._on_capslock(down)
         is_mod = vk in w.VK_SHIFTS | w.VK_CTRLS | w.VK_ALTS | w.VK_WINS
         if is_mod:
             (self.held.add if down else self.held.discard)(vk)
@@ -133,6 +149,30 @@ class Engine:
             return False
         with self.lock:
             return self._on_down(vk)
+
+    def _on_capslock(self, down):
+        s = self.app.settings
+        if not down:
+            self.caps_down = False
+            return False
+        if self.caps_down:          # กดค้าง (auto-repeat)
+            return False
+        self.caps_down = True
+        if s.get("disable_capslock_key") and not (self.held & w.VK_SHIFTS) and not self.caps:
+            self.app.ui("info", "Caps Lock ถูกปิดไว้ — ใช้ Shift+Caps Lock ถ้าต้องการ")
+            return True
+        self.caps = not self.caps
+        self.caps_streak = 0
+        if self.caps and s.get("warn_capslock_on", True):
+            self.app.ui("info", "⇪ Caps Lock เปิดอยู่")
+        return False
+
+    def caps_off(self):
+        """ปิด Caps Lock (เรียกจาก worker)"""
+        if w.capslock_on() or self.caps:
+            w.send(w.ev_vk(w.VK_CAPITAL))
+        self.caps = False
+        self.caps_streak = 0
 
     def _on_down(self, vk):
         s = self.app.settings
@@ -153,6 +193,7 @@ class Engine:
         if self.excluded:
             return False
         if mods & {"ctrl", "alt", "win"}:
+            self.force_lang = None   # อาจเป็นปุ่มสลับภาษาเอง
             self.buf = []
             self._clear_followups()
             return False
@@ -183,6 +224,7 @@ class Engine:
         key = w.VK_TO_KEY.get(vk)
         if key is not None and lang:
             if key == "`" and not shift and s["grave_key_switches_language"]:
+                self.force_lang = None
                 self.buf = []
                 self._clear_followups()
                 return False
@@ -194,7 +236,7 @@ class Engine:
                     self._clear_followups()
                     self.buf.append((key, shift))
                     self.buf_lang = self.force_lang
-                    ch = core.render([(key, shift)], self.force_lang, w.capslock_on())
+                    ch = core.render([(key, shift)], self.force_lang, self.caps)
                     self.app.work(("type", ch), frozenset())
                     return True
                 self.force_lang = None
@@ -210,9 +252,9 @@ class Engine:
                 return False
             # ตรวจระหว่างพิมพ์ (อังกฤษ -> ไทย) ไม่ต้องรอเว้นวรรค
             if s["mode"] == "auto" and lang == "en" and s.get("detect_while_typing", True):
-                th = self.app.analyzer.early_check(self.buf, w.capslock_on())
+                th = self.app.analyzer.early_check(self.buf, self.caps)
                 if th:
-                    prev = core.render(self.buf[:-1], "en", w.capslock_on())
+                    prev = core.render(self.buf[:-1], "en", self.caps)
                     self.app.work(("replace", len(self.buf) - 1, th, "th",
                                    core.Decision(core.Decision.AUTO, prev + core.render(self.buf[-1:], "en"),
                                                  th, "th", reason="while typing")),
@@ -231,13 +273,36 @@ class Engine:
         self._clear_followups()
         return False
 
+    def _caps_streak_check(self, bchar):
+        """พิมพ์ตัวใหญ่ทั้งคำหลายคำติดกันตอน Caps Lock เปิด -> น่าจะลืมปิด ถามก่อน (ไม่แก้เอง)"""
+        s = self.app.settings
+        limit = s.get("capslock_streak_warning", 2)
+        if not (self.caps and limit and self.buf_lang == "en"):
+            self.caps_streak = 0
+            return
+        typed = core.render(self.buf, "en", True)
+        if re.fullmatch(r"[A-Z]{2,}[.,!?]?", typed) and not any(sh for _, sh in self.buf):
+            self.caps_streak += 1
+        else:
+            self.caps_streak = 0
+            return
+        if self.caps_streak >= limit:
+            low = core.render(self.buf, "en", False)
+            d = core.Decision(core.Decision.SUGGEST, typed, low, "en", reason="capslock streak", caps_fix=True)
+            self.pending = {"caps_fix": True, "n": len(self.buf) + len(bchar), "text": low + bchar,
+                            "lang": "en", "orig": typed + bchar, "orig_lang": "en", "d": d}
+            self.app.ui("caps_suggest", typed, low)
+
     def _judge(self, bchar):
         """คืน True ถ้าจะกลืนปุ่มเว้นวรรค (เพราะจะพิมพ์ใหม่เองหลังแปลง)"""
         s = self.app.settings
-        caps = w.capslock_on()
+        caps = self.caps and s.get("fix_capslock", True)
         d = self.app.analyzer.analyze(self.buf, self.buf_lang, caps)
         if d.action == core.Decision.NONE:
+            self._caps_streak_check(bchar)
             return False
+        if d.caps_fix:
+            self.caps_streak = 0
         n = len(self.buf)
         if d.action == core.Decision.AUTO and s["mode"] == "auto" and (bchar == " " or s["auto_on_enter"]):
             self.last_action = {"orig": d.typed + bchar, "new": d.target + bchar,
@@ -245,11 +310,12 @@ class Engine:
                                 "typed": d.typed, "auto": True}
             self.app.work(("replace", n, d.target + bchar, d.target_lang, d), frozenset(self.held))
             self.app.analyzer.note_lang(d.target_lang)
-            self.force(d.target_lang)
+            if d.target_lang != self.buf_lang:
+                self.force(d.target_lang)
             self.stats["auto"] += 1
             return True
         # แนะนำ
-        self.pending = {"n": n + len(bchar), "text": d.target + bchar, "lang": d.target_lang,
+        self.pending = {"caps_fix": d.caps_fix, "n": n + len(bchar), "text": d.target + bchar, "lang": d.target_lang,
                         "orig": d.typed + bchar, "orig_lang": self.buf_lang, "d": d}
         self.app.ui("suggest", d.typed, d.target, d.corrected)
         return False
@@ -262,6 +328,7 @@ class App:
         self.lex = core.Lexicon()
         self.lex.add_user_words(self.settings["custom_words"])
         self.analyzer = core.Analyzer(self.lex, self.settings)
+        core.TH_CAPSLOCK_ACTS_AS_SHIFT = self.settings.get("thai_capslock_acts_as_shift", True)
         self.engine = Engine(self)
         self.jobs = queue.Queue()
         self.uiq = queue.Queue()
@@ -284,6 +351,7 @@ class App:
         self.settings = load_settings()
         self.lex.add_user_words(self.settings["custom_words"])
         self.analyzer = core.Analyzer(self.lex, self.settings)
+        core.TH_CAPSLOCK_ACTS_AS_SHIFT = self.settings.get("thai_capslock_acts_as_shift", True)
         self._excl_cache.clear()
         self.build_hotkeys()
         self.refresh_tray()
@@ -323,10 +391,12 @@ class App:
         if isinstance(job, tuple) and job[0] == "replace":
             _, n, text, lang, d = job
             w.replace_text(n, text, held)
+            if getattr(d, "caps_fix", False):
+                self.engine.caps_off()
             if s["switch_layout_after_convert"]:
                 w.switch_lang(lang)
             if s["show_popup_after_auto"]:
-                self.ui("done", d.typed, d.target, d.corrected)
+                self.ui("done", d.typed, d.target, "caps" if getattr(d, "caps_fix", False) else d.corrected)
             if s["log_history"]:
                 log(f"AUTO  {d.typed!r} -> {d.target!r}  ({d.reason})")
             return
@@ -362,6 +432,8 @@ class App:
                 return
             if pe:  # ยืนยันคำแนะนำ
                 w.replace_text(pe["n"], pe["text"], held)
+                if pe.get("caps_fix"):
+                    e.caps_off()
                 if s["switch_layout_after_convert"]:
                     w.switch_lang(pe["lang"])
                 with e.lock:
@@ -373,7 +445,7 @@ class App:
                 return
             if buf and blang:  # คำที่กำลังพิมพ์ (ยังไม่เว้นวรรค)
                 other = "th" if blang == "en" else "en"
-                new = core.render(buf, other, w.capslock_on())
+                new = core.render(buf, other, e.caps)
                 w.replace_text(len(buf), new, held)
                 with e.lock:
                     e.buf_lang = other
@@ -493,9 +565,14 @@ class App:
                               self.settings["suggestion_seconds"])
                     if self.settings["beep_on_suggest"]:
                         ctypes.windll.user32.MessageBeep(0x40)
+                elif kind == "caps_suggest":
+                    _, typed, low = msg
+                    self.show(f"⇪ Caps Lock ค้างอยู่?  {typed.strip()} → {low.strip()}",
+                              f"กด {self.hk_label('hotkey_convert_last')} เพื่อแก้คำนี้และปิด Caps Lock",
+                              self.settings["suggestion_seconds"] + 1)
                 elif kind == "done":
                     _, typed, target, corrected = msg
-                    tag = " (แก้คำให้)" if corrected else ""
+                    tag = " (แก้คำให้)" if corrected is True else (" (ปิด Caps Lock ให้แล้ว)" if corrected == "caps" else "")
                     self.show(f"✓ {target.strip()}{tag}",
                               f"จาก “{typed.strip()}” — กด {self.hk_label('hotkey_convert_last')} เพื่อย้อนกลับ", 2.0)
                 elif kind == "info":

@@ -49,12 +49,18 @@ for a, (ra, ca) in _POS.items():
                     if b != a and abs(ra - rb) <= 1 and abs(ca - cb) <= 1.1]
 
 
+# แป้นไทยเกษมณีบน Windows: Caps Lock ทำงานเหมือนกด Shift ค้าง (ตั้งค่าได้)
+TH_CAPSLOCK_ACTS_AS_SHIFT = True
+
+
 def render(keys, lang, capslock=False):
     """keys: list[(key_char, shift)] -> string"""
     m = EN_MAP if lang == "en" else TH_MAP
     out = []
     for k, sh in keys:
-        if lang == "en" and capslock and k.isalpha():
+        if capslock and lang == "en" and k.isalpha():
+            sh = not sh
+        elif capslock and lang == "th" and TH_CAPSLOCK_ACTS_AS_SHIFT:
             sh = not sh
         out.append(m.get((k, sh), ""))
     return "".join(out)
@@ -374,7 +380,8 @@ class Decision:
     AUTO = "auto"        # แก้ให้อัตโนมัติ
     SUGGEST = "suggest"  # แสดงคำแนะนำ รอผู้ใช้กดยืนยัน
 
-    def __init__(self, action, typed, target, target_lang, corrected=False, reason=""):
+    def __init__(self, action, typed, target, target_lang, corrected=False, reason="", caps_fix=False):
+        self.caps_fix = caps_fix  # ต้องปิด Caps Lock หลังแก้
         self.action = action
         self.typed = typed
         self.target = target
@@ -384,7 +391,7 @@ class Decision:
 
     def __repr__(self):
         return (f"Decision({self.action}, {self.typed!r} -> {self.target!r} "
-                f"[{self.target_lang}] corrected={self.corrected} {self.reason})")
+                f"[{self.target_lang}] corrected={self.corrected}{' caps' if self.caps_fix else ''} {self.reason})")
 
 
 class Analyzer:
@@ -412,7 +419,7 @@ class Analyzer:
             return None  # ยังอาจเป็นคำอังกฤษที่พิมพ์ไม่จบ
         if re.fullmatch(r"[a-z]+", low) and low in self.lex.en_prefix:
             return None
-        th = render(keys, "th", capslock)
+        th = render(keys, "th", False)  # ถ้า Caps Lock ค้าง ก็ยังตั้งใจพิมพ์ไทยตัวล่าง
         if th in self.ignore or len(th) < 3:
             return None
         ok, conf = th_score(self.lex, th)
@@ -433,9 +440,35 @@ class Analyzer:
             return self.history[-1]
         return None
 
+    def _caps_check(self, keys, cur_lang, other, typed):
+        """Caps Lock ค้างโดยไม่รู้ตัว:
+        - อังกฤษกลับตัว เช่น hELLO (กด Shift ตัวแรกตอน Caps เปิด) -> Hello แน่นอน
+        - ไทยกลายเป็นตัวบน (ฤฆฏโ...) -> แก้เป็นตัวล่าง
+        - ลืมเปลี่ยนภาษา + Caps ค้าง เช่น L;YLFU -> สวัสดี"""
+        t = typed.strip()
+        if t.lower() in self.ignore:
+            return None
+        inverted = cur_lang == "en" and re.fullmatch(r"[a-z][A-Z]+(?:'[A-Z]+)?[.,!?]?", t) is not None
+        cur_ok, _ = score(self.lex, typed, cur_lang)
+        if cur_ok and not inverted:
+            return None  # เช่น HELLO ตัวใหญ่ทั้งคำ อาจตั้งใจ -> ไม่แก้เอง
+        for lang in (cur_lang, other):
+            cand = render(keys, lang, False)
+            if cand.strip() == t:
+                continue
+            ok, sc = score(self.lex, cand, lang)
+            if ok and (target_ok(cand, lang, sc) or (lang == cur_lang and inverted)):
+                act = Decision.AUTO if len(keys) >= self.min_len_auto or inverted else Decision.SUGGEST
+                return Decision(act, typed, cand, lang, reason="capslock", caps_fix=True)
+        return None
+
     def analyze(self, keys, cur_lang, capslock=False):
         other = "th" if cur_lang == "en" else "en"
         typed = render(keys, cur_lang, capslock)
+        if capslock and len(keys) >= self.min_len_suggest:
+            d = self._caps_check(keys, cur_lang, other, typed)
+            if d:
+                return d
         conv = render(keys, other, capslock)
         stripped = typed.strip()
         if len(keys) < self.min_len_suggest or not stripped:
