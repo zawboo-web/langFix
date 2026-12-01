@@ -55,4 +55,9 @@ LangFix จะตรวจเจอตอนกดเว้นวรรค/Enter
 
 ทดสอบส่วนตรวจจับ: `python tests\test_core.py`
 
-พจนานุกรมสร้างจาก PyThaiNLP (Apache-2.0) และ wordfreq (MIT / CC-BY-SA)
+## License
+- **โค้ดและโปรแกรม LangFix**: [PolyForm Shield 1.0.0](LICENSE.md) — Copyright © 2026 Saw
+  - ใช้ฟรีได้ทั้งส่วนตัวและในที่ทำงาน แก้ไขเพื่อใช้เองได้
+  - **ห้าม**นำไปขาย หรือทำ/แจกจ่ายผลิตภัณฑ์ที่แข่งกับ LangFix (แม้จะแจกฟรี)
+  - ต้องการใช้นอกเหนือจากนี้ ติดต่อเจ้าของ
+- **พจนานุกรมในโฟลเดอร์ `data/`**: CC BY-SA 4.0 ตามแหล่งที่มา (wordfreq, PyThaiNLP, Thai Names Corpus) — รายละเอียดที่ [data/LICENSE.md](data/LICENSE.md)
